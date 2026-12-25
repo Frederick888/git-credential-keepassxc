@@ -20,6 +20,9 @@ pub struct MainArgs {
     /// Takes one argument in the format of [<MAX_RETRIES>[,<INTERVAL_MS>]]. Use 0 to retry indefinitely. The default interval is 1000ms.
     #[clap(long, value_parser, verbatim_doc_comment)]
     pub unlock: Option<UnlockOptions>,
+    /// Use this URL for KeePassXC lookups (get and totp) and ignore store and erase
+    #[clap(long, value_name = "URL", value_parser = NonEmptyStringValueParser::new())]
+    pub lookup_url: Option<String>,
     /// Group(s) to get credentials from
     #[clap(long, value_parser)]
     pub group: Vec<String>,
@@ -34,6 +37,13 @@ pub struct MainArgs {
     pub verbose: u8,
     #[clap(subcommand)]
     pub command: Subcommands,
+}
+
+impl MainArgs {
+    pub fn ignore_write(&self) -> bool {
+        self.lookup_url.is_some()
+            && matches!(self.command, Subcommands::Store(_) | Subcommands::Erase(_))
+    }
 }
 
 impl HasEntryFilters for MainArgs {

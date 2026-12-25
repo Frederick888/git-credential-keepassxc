@@ -408,16 +408,17 @@ fn get_logins_for<T: AsRef<str>>(
     client_id: T,
     url: T,
     filters: &EntryFilters,
-    unlock_options: &Option<UnlockOptions>,
+    main_args: &cli::MainArgs,
 ) -> Result<(Vec<LoginEntry>, String)> {
-    let databases = associated_databases(config, client_id.as_ref(), unlock_options)?;
+    let databases = associated_databases(config, client_id.as_ref(), &main_args.unlock)?;
     let id_key_pairs: Vec<_> = databases
         .iter()
         .map(|d| (d.id.as_str(), d.pkey.as_str()))
         .collect();
 
-    // ask KeePassXC for logins
-    let gl_req = GetLoginsRequest::new(url.as_ref(), None, None, &id_key_pairs[..]);
+    // Keep the original URL in notifications and in the response to Git.
+    let lookup_url = main_args.lookup_url.as_deref().unwrap_or(url.as_ref());
+    let gl_req = GetLoginsRequest::new(lookup_url, None, None, &id_key_pairs[..]);
     let (gl_resp, gl_resp_raw) = gl_req.send(client_id.as_ref(), false)?;
 
     let mut login_entries: Vec<_> = gl_resp
@@ -501,7 +502,7 @@ fn filter_group(
 
 fn get_logins<T, A>(
     config_path: T,
-    unlock_options: &Option<UnlockOptions>,
+    main_args: &cli::MainArgs,
     entry_filters: EntryFilters,
     args: &A,
 ) -> Result<()>
@@ -543,7 +544,7 @@ where
     let (client_id, _, _) = start_session()?;
 
     let (mut login_entries, login_entries_raw) =
-        get_logins_for(&config, &client_id, &url, &entry_filters, unlock_options)?;
+        get_logins_for(&config, &client_id, &url, &entry_filters, main_args)?;
 
     if args.raw() {
         // GetMode::PasswordAndTotp in raw mode is banned in CLI
@@ -640,7 +641,7 @@ where
 
 fn store_login<T: AsRef<Path>>(
     config_path: T,
-    unlock_options: &Option<UnlockOptions>,
+    main_args: &cli::MainArgs,
     entry_filters: EntryFilters,
     args: &cli::SubStoreArgs,
 ) -> Result<()> {
@@ -659,7 +660,7 @@ fn store_login<T: AsRef<Path>>(
         return Err(anyhow!("Password is missing"));
     }
 
-    let login_entries = get_logins_for(&config, &client_id, &url, &entry_filters, unlock_options)
+    let login_entries = get_logins_for(&config, &client_id, &url, &entry_filters, main_args)
         .and_then(|(entries, _)| {
             let username = git_req.username.as_ref().unwrap();
             let entries: Vec<_> = entries
@@ -908,6 +909,12 @@ fn real_main() -> Result<()> {
 
     let args = cli::MainArgs::parse();
 
+    // Git can send the retrieved credential back after authentication.
+    if args.ignore_write() {
+        io::copy(&mut io::stdin().lock(), &mut io::sink())?;
+        return Ok(());
+    }
+
     let level =
         Level::from_usize(std::cmp::min(6, args.verbose + 2) as usize).unwrap_or(Level::Error);
     let decorator = slog_term::TermDecorator::new().build();
@@ -972,7 +979,7 @@ fn real_main() -> Result<()> {
                     "Filter options (--group, --git-groups, --no-filter) cannot be used with --raw",
                 ))?;
             }
-            get_logins(config_path, &args.unlock, entry_filters, get_args)
+            get_logins(config_path, &args, entry_filters, get_args)
         }
         cli::Subcommands::Totp(totp_args) => {
             let entry_filters = totp_args.local_entry_filters(main_entry_filters);
@@ -982,11 +989,11 @@ fn real_main() -> Result<()> {
                     "Filter options (--group, --git-groups, --no-filter) cannot be used with --raw",
                 ))?;
             }
-            get_logins(config_path, &args.unlock, entry_filters, totp_args)
+            get_logins(config_path, &args, entry_filters, totp_args)
         }
         cli::Subcommands::Store(store_args) => {
             let entry_filters = store_args.local_entry_filters(main_entry_filters);
-            store_login(config_path, &args.unlock, entry_filters, store_args)
+            store_login(config_path, &args, entry_filters, store_args)
         }
         cli::Subcommands::Erase(_) => erase_login(),
         cli::Subcommands::Lock(_) => lock_database(config_path),
@@ -1016,6 +1023,74 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lookup_url_selects_keepassxc_request_url() {
+        let _guard = test_guard().lock().unwrap();
+        let host = test_host_secret_key();
+        let client = test_session_secret_key();
+        get_client_box(Some(&host.public_key()), Some(&client)).unwrap();
+        let config: Config = serde_json::from_str(
+            r#"{"databases":[{"id":"test","key":"","pkey":"","group":"","group_uuid":""}]}"#,
+        )
+        .unwrap();
+        let url = "https://git.example.com/work";
+        let alias = "https://work-token.invalid/";
+        for (args, expected) in [
+            (vec!["helper", "get"], url),
+            (vec!["helper", "--lookup-url", alias, "get"], alias),
+            (vec!["helper", "--lookup-url", alias, "totp"], alias),
+        ] {
+            let args = cli::MainArgs::parse_from(args);
+            let send = MockMessagingUtils::send_message_context();
+            send.expect().times(1).return_once(|_| Ok(()));
+            send.expect().times(1).return_once(move |message| {
+                let wrapper: serde_json::Value = serde_json::from_str(&message)?;
+                let json = to_decrypted_json(
+                    wrapper["message"].as_str().unwrap(),
+                    wrapper["nonce"].as_str().unwrap(),
+                )?;
+                let lookup: serde_json::Value = serde_json::from_str(&json)?;
+                assert_eq!(lookup["url"], expected);
+                Ok(())
+            });
+            let receive = MockMessagingUtils::receive_message_context();
+            mock_kpxc_with_cipher_response(
+                &receive,
+                &host,
+                &client.public_key(),
+                KeePassAction::TestAssociate,
+                serde_json::from_str::<TestAssociateResponse>(r#"{"success":"true"}"#).unwrap(),
+            );
+            mock_kpxc_with_cipher_response(
+                &receive,
+                &host,
+                &client.public_key(),
+                KeePassAction::GetLogins,
+                serde_json::from_str::<GetLoginsResponse>(r#"{"count":0,"entries":[]}"#).unwrap(),
+            );
+            get_logins_for(&config, "client", url, &args.entry_filters(), &args).unwrap();
+        }
+    }
+
+    #[test]
+    fn lookup_url_ignores_only_writes() {
+        for operation in ["get", "totp", "store", "erase"] {
+            let args = cli::MainArgs::parse_from([
+                "helper",
+                "--lookup-url",
+                "https://work-token.invalid/",
+                operation,
+            ]);
+            assert_eq!(args.ignore_write(), matches!(operation, "store" | "erase"));
+            assert!(!cli::MainArgs::parse_from(["helper", operation]).ignore_write());
+        }
+    }
+
+    #[test]
+    fn empty_lookup_url_is_rejected() {
+        assert!(cli::MainArgs::try_parse_from(["helper", "--lookup-url", "", "get"]).is_err());
+    }
 
     #[test]
     #[cfg(feature = "strict-caller")]

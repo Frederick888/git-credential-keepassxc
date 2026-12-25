@@ -112,6 +112,35 @@ $ git-credential-keepassxc decrypt
 
 For more details, see: [wiki/Encryption](https://github.com/Frederick888/git-credential-keepassxc/wiki/Encryption)
 
+## Looking up credentials under a different URL
+
+Use `--lookup-url <URL>` to select a KeePassXC entry by a different URL
+before KeePassXC returns any matches. For example, give an API token the URL
+`https://work-token.invalid/` in KeePassXC and use this Git configuration.
+
+```gitconfig
+[credential "https://git.example.com/work"]
+    useHttpPath = true
+    helper =
+    helper = keepassxc --lookup-url https://work-token.invalid/
+```
+
+Scope the helper to the intended HTTPS host and path. A global helper with a
+fixed lookup URL could send the same credential to unrelated hosts.
+
+Put this block after other credential helpers. The empty `helper =` clears
+only earlier helpers. Git also sends the token to any matching helpers added
+later when it calls `store`.
+
+For path-specific credentials, set `useHttpPath = true` so that
+`git credential fill` keeps the path in its output. Otherwise, passing that
+output to `git credential approve` or `reject` can select a different helper.
+
+The override applies to `get` and `totp`. Git still receives the original
+request URL. Group filters apply to the matches returned by KeePassXC.
+With this option, `store` and `erase` consume the request without changing
+KeePassXC, so this helper won't copy the token back to the original URL.
+
 ## Filtering results
 
 ### By group names
